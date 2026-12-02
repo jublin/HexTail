@@ -35,7 +35,7 @@ A **stream** merges two or more open sources, files and Elastic sources alike, i
 - the stream's sources are edited, or a source of the stream is closed and opened again;
 - a source finishes its initial load and delivered lines meanwhile (a source that is still loading when the stream opens, and a source that is reloading).
 
-Each rebuild clears the stream's row selection, its bookmarks and its late markers. A source that is simply quiet (an empty file, an Elastic window with no rows) does not trigger a rebuild when its first line arrives hours later; that line is merged like any other.
+Each rebuild clears the stream's row selection, its bookmarks and its late markers. A large stream rebuilds in the background: it keeps showing its current rows, and new lines wait, until the rebuilt rows replace them a moment later. A source that is simply quiet (an empty file, an Elastic window with no rows) does not trigger a rebuild when its first line arrives hours later; that line is merged like any other.
 
 **What it shows.** A stream always shows columns: **Time**, **Source**, **Level** and **Message**, and a plain-text line shows its raw text as the message. Each row has a coloured stripe at its left edge in its source's colour, the same colour as the dot on the stream's sidebar row and its source chip. The **Columns** menu works as for other sources, without **Composed row**, and also offers **Source**. The filter bar of a stream has one **chip per source**: click it to hide or show that source's rows (the choice is saved with the session). The inspector has a **Source** line with the source's name and colour. The selected row of a stream is saved with the session and restored once the stream's sources have loaded.
 

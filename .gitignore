@@ -141,3 +141,6 @@ build/
 !.vscode/extensions.json
 .superpowers/
 *.lscache
+
+# Pad workspace link (local server address)
+.pad.toml

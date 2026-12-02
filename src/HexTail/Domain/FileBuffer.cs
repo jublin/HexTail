@@ -71,6 +71,39 @@ public sealed class FileBuffer
         Changed?.Invoke(new BufferChange(appended, rolledOut, Cleared: false));
     }
 
+    /// <summary>
+    /// Swaps in new content (a stream rebuild): the same as <see cref="Clear"/> then
+    /// <see cref="Append(IEnumerable{Line})"/>, but a search with an entry in
+    /// <paramref name="searchResults"/> takes those indices instead of rescanning. Results are
+    /// rescanned anyway when <paramref name="lines"/> exceeds the cap (their indices would be off).
+    /// </summary>
+    public void Replace(
+        IReadOnlyList<Line> lines,
+        IReadOnlyDictionary<Search, List<int>>? searchResults = null
+    )
+    {
+        Clear();
+        var skip = Math.Max(0, lines.Count - MaxLines);
+        for (var i = skip; i < lines.Count; i++)
+            _lines.Add(lines[i]);
+        if (_lines.Count == 0)
+            return;
+
+        foreach (var search in _searches)
+        {
+            if (
+                skip == 0
+                && searchResults is not null
+                && searchResults.TryGetValue(search, out var results)
+            )
+                search.SetResults(results);
+            else
+                search.ScanAppended(this, 0);
+        }
+
+        Changed?.Invoke(new BufferChange(_lines.Count, 0, Cleared: false));
+    }
+
     /// <summary>Empties the buffer and all search results (file truncation/rotation).</summary>
     public void Clear()
     {
