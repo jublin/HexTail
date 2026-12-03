@@ -204,4 +204,49 @@ public class FileBufferTests
 
         Assert.Empty(search.Results);
     }
+
+    [Fact]
+    public void Replace_SwapsTheLines_RaisingClearedThenAppended_AndTakesPrecomputedResults()
+    {
+        var buffer = new FileBuffer();
+        buffer.Append([L("old error"), L("old")]);
+        var search = new Search(
+            new CompiledQuery("error", MatchMode.Literal, false),
+            "#f00",
+            buffer
+        );
+        buffer.AddSearch(search);
+        var changes = new List<BufferChange>();
+        buffer.Changed += changes.Add;
+
+        // The precomputed result is taken as is (deliberately not what a scan would find).
+        buffer.Replace(
+            [L("new"), L("new error"), L("newer")],
+            new Dictionary<Search, List<int>> { [search] = [2] }
+        );
+
+        Assert.Equal(["new", "new error", "newer"], buffer.Lines.Select(l => l.Raw));
+        Assert.Equal([2], search.Results);
+        Assert.Equal([new BufferChange(0, 0, true), new BufferChange(3, 0, false)], changes);
+    }
+
+    [Fact]
+    public void Replace_ScansSearchesWithoutAResult_AndCapsTheLinesWhichRescansAll()
+    {
+        var buffer = new FileBuffer(maxLines: 2);
+        var kept = new Search(new CompiledQuery("error", MatchMode.Literal, false), "#f00", buffer);
+        var added = new Search(new CompiledQuery("warn", MatchMode.Literal, false), "#ff0", buffer);
+        buffer.AddSearch(kept);
+        buffer.AddSearch(added);
+
+        // Three lines into a cap of two: indices of a precomputed result would be off, so it is rescanned.
+        buffer.Replace(
+            [L("error 1"), L("warn 2"), L("error 3")],
+            new Dictionary<Search, List<int>> { [kept] = [0, 2] }
+        );
+
+        Assert.Equal(["warn 2", "error 3"], buffer.Lines.Select(l => l.Raw));
+        Assert.Equal([1], kept.Results);
+        Assert.Equal([0], added.Results);
+    }
 }

@@ -174,4 +174,11 @@ public sealed class Search
     }
 
     internal void ClearResults() => _results.Clear();
+
+    /// <summary>Takes results computed elsewhere (ascending indices into the parent buffer).</summary>
+    internal void SetResults(IEnumerable<int> results)
+    {
+        _results.Clear();
+        _results.AddRange(results);
+    }
 }

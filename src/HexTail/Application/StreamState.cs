@@ -27,6 +27,14 @@ public sealed class StreamState
     );
     private Snapshot _snapshot = Snapshot.Empty;
 
+    // The member ids the current merger was built for (a closed member keeps its slot until the next
+    // member change), so a rebuild's fresh merger matches it.
+    private IReadOnlyList<string> _mergerIds = [];
+
+    // Member lines delivered while a background rebuild runs: its snapshot predates them, so they are
+    // merged once its result is applied.
+    private readonly List<(string MemberId, IReadOnlyList<Line> Lines)> _deferred = [];
+
     // Members that are still loading (just opened, reset, or an Elastic range in flight): the lines they
     // deliver are merged by re-merging the stream once the load is complete, so a source that is still
     // loading does not leave late rows behind. A member stays armed until its own loaded event (a file's
@@ -175,6 +183,42 @@ public sealed class StreamState
 
     /// <summary>True once the member set changed in a way that needs the next drain to re-merge every member.</summary>
     internal bool NeedsRebuild { get; set; }
+
+    /// <summary>
+    /// The rebuild running in the background, or null. While it runs, the stream keeps its old rows, the
+    /// merger is idle, and member lines are deferred (<see cref="Defer"/>). Under AppState's lock.
+    /// </summary>
+    internal Task<StreamRebuildResult>? PendingRebuild { get; private set; }
+
+    /// <summary>
+    /// Starts a rebuild: drops any rebuild still running (its snapshot is older) and the lines deferred
+    /// for it, and returns a fresh merger for the current member ids.
+    /// </summary>
+    internal StreamMerger BeginRebuild()
+    {
+        PendingRebuild = null;
+        _deferred.Clear();
+        return new StreamMerger(_mergerIds, _hold, _clock);
+    }
+
+    internal void RunInBackground(Task<StreamRebuildResult> rebuild) => PendingRebuild = rebuild;
+
+    /// <summary>A member delivered lines while a background rebuild runs.</summary>
+    internal void Defer(string memberId, IReadOnlyList<Line> lines) =>
+        _deferred.Add((memberId, lines));
+
+    /// <summary>
+    /// A rebuild's rows were applied: its merger takes over and the lines deferred meanwhile are queued
+    /// on it, to be released by the next <see cref="StreamMerger.Release"/>.
+    /// </summary>
+    internal void CompleteRebuild(StreamMerger merger)
+    {
+        Merger = merger;
+        PendingRebuild = null;
+        foreach (var (memberId, lines) in _deferred)
+            merger.Add(memberId, lines);
+        _deferred.Clear();
+    }
 
     internal IReadOnlyList<FileTabState> MemberTabs => _snapshot.Tabs;
 
@@ -328,7 +372,10 @@ public sealed class StreamState
                 _loading[tab.Id] = default;
         _hiddenKeys.IntersectWith(definition.Members.Select(member => member.Key));
         _snapshot = new Snapshot(ids, keys, tabs, missing, HiddenIdsFor(ids, keys));
+        _mergerIds = ids;
         Merger = new StreamMerger(ids, _hold, _clock);
+        PendingRebuild = null;
+        _deferred.Clear();
         NeedsRebuild = true;
     }
 

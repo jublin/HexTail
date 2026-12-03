@@ -40,6 +40,18 @@ public sealed class AppState : IAsyncDisposable
 
     /// <summary>Test seam: the clock streams use for line arrival times. Read when a stream opens.</summary>
     internal Func<DateTimeOffset> StreamClock { get; set; } = () => DateTimeOffset.UtcNow;
+
+    /// <summary>
+    /// Streams whose open members hold fewer lines than this rebuild inline (a few milliseconds); larger
+    /// ones rebuild in the background (<see cref="RunStreamRebuild"/>) so the UI thread doesn't stall.
+    /// </summary>
+    internal int StreamRebuildInlineLimit { get; set; } = 50_000;
+
+    /// <summary>Runs a background stream rebuild. Tests replace it to control when rebuilds finish.</summary>
+    internal Func<
+        Func<StreamRebuildResult>,
+        Task<StreamRebuildResult>
+    > RunStreamRebuild { get; set; } = work => Task.Run(work);
     private const int MaxEventsPerDrain = 128;
 
     public AppState(
@@ -1325,24 +1337,56 @@ public sealed class AppState : IAsyncDisposable
     private static void ApplyPendingSelection(FileTabState tab)
     {
         var state = tab.Stream!;
-        if (state.PendingSelection is not { } line || state.AnyMemberLoading || state.NeedsRebuild)
+        if (
+            state.PendingSelection is not { } line
+            || state.AnyMemberLoading
+            || state.NeedsRebuild
+            || state.PendingRebuild is not null
+        )
             return;
         state.PendingSelection = null;
         if (line >= 0 && line < tab.Buffer.Count)
             tab.SelectedLine = line;
     }
 
-    /// <summary>Clears the stream's buffer and re-merges every open member's current lines in one pass. Under _gate.</summary>
-    private static void RebuildStream(FileTabState tab)
+    /// <summary>
+    /// Re-merges every open member's current lines into the stream's buffer. Small streams rebuild here;
+    /// larger ones merge snapshots of the member buffers in the background, and a later drain applies the
+    /// result (<see cref="ApplyStreamRebuild"/>) while the stream keeps showing its old rows. Returns true
+    /// when the buffer was rebuilt now. Under _gate.
+    /// </summary>
+    private bool RebuildStream(FileTabState tab, bool inline = false)
     {
         var state = tab.Stream!;
         state.NeedsRebuild = false;
         state.ResolveRange();
-        state.Merger.Reset();
-        tab.Buffer.Clear();
+        var merger = state.BeginRebuild();
+        var total = 0;
         foreach (var member in state.MemberTabs)
-            state.Merger.Add(member.Id, member.Buffer.Lines);
-        tab.Buffer.Append(state.Merger.FlushAll());
+            total += member.Buffer.Count;
+        inline |= total < StreamRebuildInlineLimit;
+
+        var members = new List<(string, IReadOnlyList<Line>)>(state.MemberTabs.Count);
+        foreach (var member in state.MemberTabs)
+            members.Add((member.Id, inline ? member.Buffer.Lines : member.Buffer.Lines.ToArray()));
+        var searches = tab.Buffer.Searches.ToArray();
+        var maxLines = tab.Buffer.MaxLines;
+        StreamRebuildResult Build() => StreamRebuild.Run(merger, members, maxLines, searches);
+
+        if (inline)
+        {
+            ApplyStreamRebuild(tab, Build());
+            return true;
+        }
+        state.RunInBackground(RunStreamRebuild(Build));
+        return false;
+    }
+
+    /// <summary>Swaps a rebuild's rows into the stream and hands it the rebuild's merger. Under _gate.</summary>
+    private static void ApplyStreamRebuild(FileTabState tab, StreamRebuildResult result)
+    {
+        tab.Buffer.Replace(result.Lines, result.SearchResults);
+        tab.Stream!.CompleteRebuild(result.Merger);
     }
 
     public Search AddSearch(
@@ -1777,13 +1821,18 @@ public sealed class AppState : IAsyncDisposable
                 if (tab is null)
                     return;
                 tab.Buffer.Append(lines);
-                // Feed every open stream that merges this member (a stream awaiting a rebuild re-reads
-                // the member buffers instead, so it skips the incremental add).
+                // Feed every open stream that merges this member. A stream awaiting a rebuild re-reads
+                // the member buffers instead, so it skips the incremental add; one whose rebuild is running
+                // holds the lines until its result (from an older snapshot) is applied.
                 if (_memberStreams.TryGetValue(sourceId, out var streams))
                     foreach (var stream in streams)
                     {
                         stream.NoteDelivery(sourceId);
-                        if (!stream.NeedsRebuild)
+                        if (stream.NeedsRebuild)
+                            continue;
+                        if (stream.PendingRebuild is not null)
+                            stream.Defer(sourceId, lines);
+                        else
                             stream.Merger.Add(sourceId, lines);
                     }
             }
@@ -1892,10 +1941,20 @@ public sealed class AppState : IAsyncDisposable
                     state.NeedsRebuild = true;
                 if (state.NeedsRebuild)
                 {
-                    RebuildStream(streamTab);
-                    changed = true;
+                    changed |= RebuildStream(streamTab);
                     ApplyPendingSelection(streamTab);
                     continue;
+                }
+                if (state.PendingRebuild is { } pending)
+                {
+                    if (!pending.IsCompleted)
+                        continue;
+                    // A background rebuild that failed is redone inline, as rebuilds were before.
+                    if (pending.IsCompletedSuccessfully)
+                        ApplyStreamRebuild(streamTab, pending.Result);
+                    else
+                        RebuildStream(streamTab, inline: true);
+                    changed = true;
                 }
                 var released = state.Merger.Release();
                 if (released.Count > 0)

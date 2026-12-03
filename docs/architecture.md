@@ -111,7 +111,15 @@ flowchart LR
   guards every merger call. A member's `SourceReset` (truncation, rotation,
   Elastic reload or range change) flags its streams for rebuild: the stream
   buffer is cleared and every member's current buffer is merged again, which
-  also clears the stream's selection and bookmarks.
+  also clears the stream's selection and bookmarks. The merge itself is
+  `StreamRebuild.Run` (a fresh merger, `FlushAll`, the cap, and each search's
+  results). When the open members hold fewer than
+  `AppState.StreamRebuildInlineLimit` (50,000) lines it runs inline under the
+  lock. Larger rebuilds copy the member buffers under the lock, run on the thread
+  pool (`StreamState.PendingRebuild`), and a later drain swaps the result in with
+  `FileBuffer.Replace`. Until then the stream keeps its old rows and member lines
+  are deferred, then queued on the new merger. A newer rebuild replaces a
+  running one, and a failed one is redone inline.
 - A stream renders as columns (`ColumnLayout.DefaultFor` gives Time | Source |
   Level | Message) and has its own rules, level mask, searches and column
   layout. Per-source hide toggles and the time range live on `StreamState`;

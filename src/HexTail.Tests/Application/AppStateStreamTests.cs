@@ -1221,4 +1221,129 @@ public sealed class AppStateStreamTests
         Assert.False(tab.Stream.AnyMemberLoading);
         AssertSortedAndOnTime(tab, "a1", "b2", "a3", "b4");
     }
+
+    /// <summary>Holds background stream rebuilds until a test finishes them, in any order.</summary>
+    private sealed class HeldRebuilds
+    {
+        public List<(
+            Func<StreamRebuildResult> Work,
+            TaskCompletionSource<StreamRebuildResult> Done
+        )> Pending { get; } = [];
+
+        public Task<StreamRebuildResult> Run(Func<StreamRebuildResult> work)
+        {
+            var done = new TaskCompletionSource<StreamRebuildResult>(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+            Pending.Add((work, done));
+            return done.Task;
+        }
+
+        public void Finish(int index) => Pending[index].Done.SetResult(Pending[index].Work());
+    }
+
+    /// <summary>
+    /// Two quiet, loaded members (tailers stopped, so lines come only from <c>Publish</c>) and their open
+    /// stream, with every rebuild sent to the background and its first one finished and applied.
+    /// </summary>
+    private static async Task<(
+        FileTabState Tab,
+        FileTabState B,
+        HeldRebuilds Held
+    )> OpenWithHeldRebuilds(Harness h)
+    {
+        var a = await h.OpenLoaded(h.Write("a.log", FirstLines), 2);
+        var b = await h.OpenLoaded(h.Write("b.log", SecondLines), 2);
+        await a.Tailer.DisposeAsync();
+        await b.Tailer.DisposeAsync();
+        var held = new HeldRebuilds();
+        h.State.StreamRebuildInlineLimit = 0;
+        h.State.RunStreamRebuild = held.Run;
+        var made = await h.State.CreateStreamAsync("Both", [a, b], Ct);
+        var tab = (await h.State.OpenStreamAsync(made.Id, Ct))!;
+
+        Assert.Empty(tab.Buffer.Lines);
+        Assert.Single(held.Pending);
+        held.Finish(0);
+        Assert.True(h.State.DrainTailerEvents());
+        AssertSortedAndOnTime(tab, "a1", "b2", "a3", "b4");
+        return (tab, b, held);
+    }
+
+    private static void PublishB6(Harness h, FileTabState b)
+    {
+        var offset = b.Buffer[0].Timestamp!.Value.Offset;
+        Assert.True(
+            h.Tailers.Publish(new SourceLines(b.Id, [Stamped(b, "10:00:06", "b6", offset)]))
+        );
+        h.State.DrainTailerEvents();
+        Assert.Equal(3, b.Buffer.Count);
+    }
+
+    [Fact]
+    public async Task ALargeRebuild_RunsInTheBackground_KeepsTheOldRows_ThenMergesLinesThatArrivedMeanwhile()
+    {
+        await using var h = new Harness();
+        var (tab, b, held) = await OpenWithHeldRebuilds(h);
+
+        tab.Stream!.NeedsRebuild = true;
+        h.State.DrainTailerEvents();
+        Assert.Equal(2, held.Pending.Count);
+        Assert.Equal(["a1", "b2", "a3", "b4"], Words(tab));
+
+        // A member line arriving while the rebuild runs is held for it, not merged into the old rows.
+        PublishB6(h, b);
+        Assert.Equal(["a1", "b2", "a3", "b4"], Words(tab));
+
+        held.Finish(1);
+        Assert.True(h.State.DrainTailerEvents());
+        AssertSortedAndOnTime(tab, "a1", "b2", "a3", "b4");
+
+        // The held line then merges as usual: behind the watermark until the hold expires.
+        h.Now += TimeSpan.FromSeconds(6);
+        h.State.DrainTailerEvents();
+        AssertSortedAndOnTime(tab, "a1", "b2", "a3", "b4", "b6");
+    }
+
+    [Fact]
+    public async Task ARebuildRequestedWhileOneIsRunning_ReplacesIt_AndTheStaleResultIsIgnored()
+    {
+        await using var h = new Harness();
+        var (tab, b, held) = await OpenWithHeldRebuilds(h);
+
+        tab.Stream!.NeedsRebuild = true;
+        h.State.DrainTailerEvents();
+        PublishB6(h, b);
+        tab.Stream.NeedsRebuild = true;
+        h.State.DrainTailerEvents();
+        Assert.Equal(3, held.Pending.Count);
+
+        held.Finish(1);
+        h.State.DrainTailerEvents();
+        Assert.Equal(["a1", "b2", "a3", "b4"], Words(tab));
+
+        // The newer rebuild read b6 from the member buffer, so it is not merged a second time.
+        held.Finish(2);
+        Assert.True(h.State.DrainTailerEvents());
+        AssertSortedAndOnTime(tab, "a1", "b2", "a3", "b4", "b6");
+        h.Now += TimeSpan.FromSeconds(6);
+        h.State.DrainTailerEvents();
+        AssertSortedAndOnTime(tab, "a1", "b2", "a3", "b4", "b6");
+    }
+
+    [Fact]
+    public async Task AFailedBackgroundRebuild_IsRedoneInline()
+    {
+        await using var h = new Harness();
+        var (tab, b, held) = await OpenWithHeldRebuilds(h);
+
+        tab.Stream!.NeedsRebuild = true;
+        h.State.DrainTailerEvents();
+        PublishB6(h, b);
+        held.Pending[1].Done.SetException(new InvalidOperationException("boom"));
+
+        Assert.True(h.State.DrainTailerEvents());
+        Assert.Equal(2, held.Pending.Count);
+        AssertSortedAndOnTime(tab, "a1", "b2", "a3", "b4", "b6");
+    }
 }
